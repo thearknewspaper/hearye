@@ -718,6 +718,7 @@ private final class DownloaderModel: ObservableObject {
             isApplyingAutomaticFilename = false
         }
         let outputURL = directory.appendingPathComponent("\(baseName).\(format.rawValue)")
+        MeetingWatcher.launchTranscriber()
         stagingDirectory = makeStagingDirectory(for: directory)
 
         var arguments = [
@@ -1255,6 +1256,22 @@ private enum MeetingWatcher {
         task.arguments = ["-g", "-a", app, file.path]
         try? task.run()
     }
+
+    /// The Ark edition: MacWhisper's watch folder only transcribes while the app
+    /// is running, so start it, in the background, when a download begins. No file
+    /// is passed, or the watch folder and the handoff would each transcribe it.
+    /// Does nothing if MacWhisper is already running or isn't installed.
+    static func launchTranscriber() {
+        guard !AppIdentity.isPublic else { return }
+        let bundleID = "com.goodsnooze.MacWhisper"
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty else { return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        task.arguments = ["-g", "-b", bundleID]
+        task.standardError = FileHandle.nullDevice
+        try? task.run()
+    }
+
     static var stateURL: URL { stateDirectory.appendingPathComponent("watcher.json") }
 
     static func loadState() -> WatcherState {
@@ -1813,6 +1830,7 @@ private enum MeetingWatcher {
         try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let base = uniqueAudioBaseName(sanitizedBaseName(title), extension: "m4a", in: downloads)
         let outputURL = downloads.appendingPathComponent("\(base).m4a")
+        launchTranscriber()
 
         var targetURL = resolvePlayable(mediaURL)
         var extraArguments: [String] = []

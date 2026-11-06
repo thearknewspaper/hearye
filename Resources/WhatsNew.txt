@@ -1,3 +1,6 @@
+• The Ark edition: HearYe starts MacWhisper when a download begins, so its watch folder can pick up the audio.
+
+From 2.4.1:
 • The main window now shows your version and edition, with a link to check for updates.
 
 From 2.4:

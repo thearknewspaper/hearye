@@ -472,7 +472,7 @@ struct AppVersionLine: View {
     @ObservedObject private var updates = UpdateChecker.shared
 
     private func link(_ title: String, _ action: @escaping () -> Void) -> some View {
-        Button(title, action: action).buttonStyle(.link)
+        Button(title, action: action).buttonStyle(.bordered).controlSize(.small)
     }
 
     var body: some View {
