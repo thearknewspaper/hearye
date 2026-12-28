@@ -929,6 +929,7 @@ private final class DownloaderModel: ObservableObject {
             didFail = false
             status = "Saved \(written.lastPathComponent) to \(MeetingWatcher.displayPath(downloadsDirectory))."
             MeetingWatcher.handOff(written)
+            MacWhisper.track(written)
             downloadLog.notice("Saved \(written.path, privacy: .public)")
         } else if exitCode == 0 && (skippedExistingFile || !exists) {
             // Exit 0 is not proof anything was written.
@@ -1064,7 +1065,31 @@ private func makeStagingDirectory(for destination: URL) -> URL? {
                                  appropriateFor: destination, create: true)
 }
 
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// The missed-recording alert's button. macOS starts the app to deliver
+    /// the click, so the delegate has to be in place before launch finishes.
+    static let missedCategory = UNNotificationCategory(
+        identifier: "missed", actions: [UNNotificationAction(identifier: "open", title: "Open in MacWhisper")],
+        intentIdentifiers: [])
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        UNUserNotificationCenter.current().setNotificationCategories([Self.missedCategory])
+        MacWhisper.startChecksIfNeeded()
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard response.actionIdentifier == "open",
+              let file = response.notification.request.content.userInfo["file"] as? String,
+              let problem = MacWhisper.openByRequest(file) else { return }
+        MeetingWatcher.showIconDialog(title: "Not opened", body: problem)
+    }
+
+    /// Without this, alerts are swallowed while the window is in front.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
     /// Ask for notification permission once the app has actually finished
     /// launching — asking during view construction registered nothing with
     /// Notification Center. The outcome is written to a small support log so
@@ -1104,6 +1129,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 /// The watcher's folders, for code in other files (MeetingWatcher is private).
 enum MeetingWatcherPaths {
     static var stateDirectory: URL { MeetingWatcher.stateDirectory }
+    static var homeDirectory: URL { MeetingWatcher.homeDirectory }
 }
 
 private struct WatchedChannel: Codable, Identifiable, Equatable {
@@ -1262,8 +1288,8 @@ private enum MeetingWatcher {
     /// is passed, or the watch folder and the handoff would each transcribe it.
     /// Does nothing if MacWhisper is already running or isn't installed.
     static func launchTranscriber() {
-        guard !AppIdentity.isPublic else { return }
-        let bundleID = "com.goodsnooze.MacWhisper"
+        guard !AppIdentity.isPublic, MacWhisper.pretend == nil else { return }
+        let bundleID = MacWhisper.bundleID
         guard NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -1895,6 +1921,7 @@ private enum MeetingWatcher {
         }
         watcherLog.notice("Watcher saved \(outputURL.lastPathComponent, privacy: .public) for \(channelTitle, privacy: .public)")
         handOff(outputURL)
+        MacWhisper.track(outputURL)
         return true
     }
 
@@ -1904,10 +1931,12 @@ private enum MeetingWatcher {
     /// NSUserNotificationAlertStyle "alert", so once the reporter grants
     /// permission these default to the persistent style — on screen until
     /// dismissed, not a banner that slides away while nobody is at the desk.
-    static func alert(title: String, body: String) async {
+    /// `missedFile` adds an Open in MacWhisper button for that recording.
+    static func alert(title: String, body: String, missedFile: String? = nil) async {
         // Test runs (HEARYE_HOME sandboxes) print alerts instead of posting them.
         if ProcessInfo.processInfo.environment["HEARYE_PRINT_ALERTS"] != nil {
-            print("ALERT: \(title) — \(body)")
+            print("ALERT: \(title) — \(body)\(missedFile.map { " [Open in MacWhisper: \($0)]" } ?? "")")
+            fflush(stdout)
             return
         }
         // Notification Center only accepts posts from an instance of the app
@@ -1917,27 +1946,33 @@ private enum MeetingWatcher {
         if let bundleID = Bundle.main.bundleIdentifier {
             let open = Process()
             open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            open.arguments = ["-n", "-b", bundleID, "--args", "--alert", title, body]
+            open.arguments = ["-n", "-b", bundleID, "--args", "--alert", title, body] + (missedFile.map { ["--missed", $0] } ?? [])
             if (try? open.run()) != nil {
                 open.waitUntilExit()
                 if open.terminationStatus == 0 { return }
             }
         }
         // No launchable bundle — show the dialog from here instead.
-        showIconDialog(title: title, body: body)
+        showIconDialog(title: title, body: body, missedFile: missedFile)
     }
 
     /// A dialog carrying the app's own icon that stays until dismissed. Used
     /// wherever Notification Center is unavailable. Not waited on: the
     /// osascript process lives exactly as long as the dialog does.
-    static func showIconDialog(title: String, body: String) {
+    static func showIconDialog(title: String, body: String, missedFile: String? = nil) {
         func escaped(_ value: String) -> String {
             value.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
         }
-        var script = "display dialog \"\(escaped(body))\" with title \"\(escaped(title))\" buttons {\"OK\"} default button \"OK\""
+        // OK stays the default, so Return never opens a file by accident.
+        let buttons = missedFile == nil ? "{\"OK\"}" : "{\"Open in MacWhisper\", \"OK\"}"
+        var script = "display dialog \"\(escaped(body))\" with title \"\(escaped(title))\" buttons \(buttons) default button \"OK\""
         if let icon = Bundle.main.url(forResource: "HearYe", withExtension: "icns") {
             script += " with icon POSIX file \"\(escaped(icon.path))\""
+        }
+        if let missedFile, let executable = Bundle.main.executablePath {
+            script = "if button returned of (\(script)) is \"Open in MacWhisper\" then do shell script "
+                + "quoted form of \"\(escaped(executable))\" & \" --open-in-macwhisper \" & quoted form of \"\(escaped(missedFile))\""
         }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -1950,6 +1985,8 @@ private enum MeetingWatcher {
     /// `force` is the Check Now button: run for the ticked channels even
     /// while scheduled watching is switched off.
     static func runOnce(force: Bool = false) async {
+        // Picks up any transcript check a restart cut short.
+        MacWhisper.startChecksIfNeeded()
         var state = loadState()
         guard state.enabled || force, !state.channels.isEmpty else {
             watcherLog.notice("Watcher ran with nothing to do (disabled or no channels).")
@@ -2214,6 +2251,7 @@ private final class WatcherModel: ObservableObject {
                     || live?.title != self.progress?.title {
                     self.progress = live
                 }
+                self.refreshTranscripts()
             }
         }
     }
@@ -2222,8 +2260,25 @@ private final class WatcherModel: ObservableObject {
     /// Live view of what the watcher process is doing, whether it was started
     /// by Check now or by the schedule; nil when nothing is happening.
     @Published private(set) var progress: WatcherProgress?
+    /// Recent recordings whose transcripts are being looked for.
+    @Published private(set) var transcripts: [SavedRecording] = []
+    private var transcriptsStamp: Date?
     @Published private(set) var noticeText: String?
     @Published private(set) var noticeIsError = false
+
+    private func refreshTranscripts() {
+        let stamp = RecordingStore.stamp
+        guard stamp != transcriptsStamp else { return }
+        transcriptsStamp = stamp
+        let recent = RecordingStore.all().filter {
+            $0.transcript != .untracked && $0.transcript != .unknown && Date().timeIntervalSince($0.savedAt) < 3 * 86_400
+        }
+        transcripts = Array(recent.prefix(5))
+    }
+
+    func openInMacWhisper(_ recording: SavedRecording) {
+        if let problem = MacWhisper.openByRequest(recording.file) { notice(problem, isError: false) }
+    }
 
     var enabledBinding: Binding<Bool> {
         Binding(get: { self.state.enabled }, set: { self.setEnabled($0) })
@@ -2664,6 +2719,43 @@ private struct WatcherSectionView: View {
     }
 }
 
+/// Whether MacWhisper has each recent recording.
+private struct TranscriptsView: View {
+    @ObservedObject var model: WatcherModel
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Transcripts").font(.headline)
+                ForEach(model.transcripts) { recording in
+                    HStack(spacing: 8) {
+                        Image(systemName: Self.look(recording.transcript).icon)
+                            .foregroundStyle(Self.look(recording.transcript).tint)
+                        Text(recording.name).font(.subheadline).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 8)
+                        Text(Self.look(recording.transcript).label).font(.caption).foregroundStyle(.secondary)
+                        if recording.transcript == .missed || recording.transcript == .closed {
+                            Button("Open in MacWhisper") { model.openInMacWhisper(recording) }.controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    private static func look(_ state: SavedRecording.Transcript) -> (icon: String, tint: Color, label: String) {
+        switch state {
+        case .ready: return ("checkmark.circle.fill", .green, "Transcript ready")
+        case .missed: return ("exclamationmark.triangle.fill", .orange, "MacWhisper missed this")
+        case .closed: return ("exclamationmark.triangle.fill", .orange, "MacWhisper is closed")
+        case .unfinished: return ("exclamationmark.triangle.fill", .orange, "Started but not finished")
+        case .waiting, .untracked, .unknown: return ("clock", .secondary, "Waiting for MacWhisper")
+        }
+    }
+}
+
 /// The boards found at a source, and which of them to follow.
 private struct BoardChoice: Identifiable {
     let channel: WatchedChannel
@@ -2834,6 +2926,8 @@ private struct ContentView: View {
 
             WatcherSectionView(model: watcherModel)
 
+            if !watcherModel.transcripts.isEmpty { TranscriptsView(model: watcherModel) }
+
             VStack(alignment: .leading, spacing: 8) {
                 if let progress = model.progress {
                     ProgressView(value: progress)
@@ -2944,6 +3038,30 @@ private enum HearYeMain {
             await MeetingWatcher.runOnce(force: CommandLine.arguments.contains("--force"))
             return
         }
+        if CommandLine.arguments.contains("--transcript-check") {
+            await MacWhisper.runChecks { title, body, missed in
+                await MeetingWatcher.alert(title: title, body: body, missedFile: missed)
+            }
+            return
+        }
+        // The dialog's Open in MacWhisper button.
+        if let index = CommandLine.arguments.firstIndex(of: "--open-in-macwhisper"),
+           CommandLine.arguments.count > index + 1 {
+            if let problem = MacWhisper.openByRequest(CommandLine.arguments[index + 1]) {
+                await MeetingWatcher.alert(title: "Not opened", body: problem)
+            }
+            return
+        }
+        // Support diagnostic: what MacWhisper's library says about a file
+        // (`HearYe --transcript-status <file>`), counting from its own date.
+        if let index = CommandLine.arguments.firstIndex(of: "--transcript-status"),
+           CommandLine.arguments.count > index + 1 {
+            let file = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let created = (try? file.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+            print("installed: \(MacWhisper.isInstalled), running: \(MacWhisper.isRunning)")
+            print(MacWhisper.lookup(file, savedAt: created))
+            return
+        }
         // The watcher hands alerts to a LaunchServices-launched instance of the
         // app (`open -n -b <bundle id> --args --alert <title> <body>`), the
         // only context Notification Center accepts posts from. Post and exit.
@@ -2951,6 +3069,10 @@ private enum HearYeMain {
            CommandLine.arguments.count > index + 2 {
             let title = CommandLine.arguments[index + 1]
             let body = CommandLine.arguments[index + 2]
+            var missedFile: String?
+            if let m = CommandLine.arguments.firstIndex(of: "--missed"), CommandLine.arguments.count > m + 1 {
+                missedFile = CommandLine.arguments[m + 1]
+            }
             let center = UNUserNotificationCenter.current()
             var status = await center.notificationSettings().authorizationStatus
             if status == .notDetermined {
@@ -2964,13 +3086,18 @@ private enum HearYeMain {
                 content.title = title
                 content.body = body
                 content.sound = .default
+                if let missedFile {
+                    center.setNotificationCategories([AppDelegate.missedCategory])
+                    content.categoryIdentifier = AppDelegate.missedCategory.identifier
+                    content.userInfo = ["file": missedFile]
+                }
                 let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
                 if (try? await center.add(request)) != nil { return }
             }
             // Not permitted (a managed Mac can refuse outright, and the daemon
             // then drops posts silently): a dialog with the app's icon that
             // stays until dismissed is the visible alternative.
-            MeetingWatcher.showIconDialog(title: title, body: body)
+            MeetingWatcher.showIconDialog(title: title, body: body, missedFile: missedFile)
             return
         }
         // Support diagnostic: post one alert through each channel, from a

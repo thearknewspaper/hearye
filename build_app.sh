@@ -50,7 +50,9 @@ build_target() {
     -o "$BUILD_DIR/HearYe-$arch" \
     "$SCRIPT_DIR/MeetingAudioDownloader.swift" \
     "$SCRIPT_DIR/NewsroomKit.swift" \
-    "$SCRIPT_DIR/EngineUpdater.swift"
+    "$SCRIPT_DIR/EngineUpdater.swift" \
+    "$SCRIPT_DIR/MacWhisper.swift" \
+    "$SCRIPT_DIR/Recordings.swift"
 }
 
 case "$TARGET_ARCH" in
