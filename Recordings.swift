@@ -22,6 +22,8 @@ struct SavedRecording: Codable, Identifiable, Equatable {
     var transcript: Transcript
     /// How long MacWhisper has been open, and the Mac awake, since it was saved.
     var openSeconds: Double = 0
+    /// `LinkKey`s of where it came from: the page and the media behind it.
+    var links: [String]?
 
     var fileURL: URL { URL(fileURLWithPath: file) }
     var name: String { fileURL.deletingPathExtension().lastPathComponent }
@@ -47,6 +49,12 @@ enum RecordingStore {
         return files.filter { $0.pathExtension == "json" }
             .compactMap { try? decoder.decode(SavedRecording.self, from: Data(contentsOf: $0)) }
             .sorted { $0.savedAt > $1.savedAt }
+    }
+
+    /// The latest recording made from any of `links`.
+    static func saved(from links: [String]) -> SavedRecording? {
+        let keys = Set(links.map(LinkKey.of))
+        return all().first { !keys.isDisjoint(with: $0.links ?? []) }
     }
 
     /// Changes whenever a record is added or rewritten, so the window can tell
@@ -201,5 +209,52 @@ struct RecordingDetails: Codable {
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(details) else { return }
         try? data.write(to: url(for: audio), options: .withoutOverwriting)
+    }
+}
+
+/// One name for a meeting's recording, however its link is written.
+enum LinkKey {
+    static func of(_ link: String) -> String {
+        guard let url = URL(string: link), let host = url.host?.lowercased() else { return link }
+        if let id = youTubeID(in: url) { return "youtube:\(id)" }
+        if host == "vimeo.com" || host.hasSuffix(".vimeo.com"),
+           let id = url.pathComponents.first(where: { $0.count > 5 && $0.allSatisfy(\.isNumber) }) {
+            return "vimeo:\(id)"
+        }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        if host == "granicus.com" || host.hasSuffix(".granicus.com") {
+            // /player/clip/123, /videos/123/player, MediaPlayer.php?clip_id=123
+            let parts = url.pathComponents
+            let inPath = parts.firstIndex { $0 == "clip" || $0 == "videos" }.flatMap { $0 + 1 < parts.count ? parts[$0 + 1] : nil }
+            if let clip = query.first(where: { $0.name == "clip_id" })?.value ?? inPath, !clip.isEmpty, clip.allSatisfy(\.isNumber) {
+                return "granicus:\(host):\(clip)"
+            }
+        }
+        // Anything else is itself, less what doesn't change the page. The
+        // query stays: on many sites it's what names the meeting.
+        let site = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let port = url.port.map { ":\($0)" } ?? ""
+        var path = url.path
+        while path.hasSuffix("/") { path.removeLast() }
+        let kept = query.filter { !$0.name.lowercased().hasPrefix("utm_") }
+            .map { "\($0.name)=\($0.value ?? "")" }.sorted().joined(separator: "&")
+        return site + port + path + (kept.isEmpty ? "" : "?\(kept)")
+    }
+
+    /// The video id in any form of YouTube link.
+    static func youTubeID(in url: URL) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        var id: String?
+        if host == "youtu.be" {
+            id = parts.first
+        } else if host == "youtube.com" || host.hasSuffix(".youtube.com") || host.hasSuffix("youtube-nocookie.com") {
+            if let first = parts.first, ["live", "embed", "shorts", "v"].contains(first) {
+                id = parts.dropFirst().first
+            } else {
+                id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "v" }?.value
+            }
+        }
+        return id.flatMap { $0.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) == nil ? nil : $0 }
     }
 }

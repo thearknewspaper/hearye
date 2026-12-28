@@ -472,6 +472,9 @@ private final class DownloaderModel: ObservableObject {
     private var didFinishCurrentDownload = false
     private var observedOutputPath: String?
     private var currentInfo: RecordingInfo?
+    private var currentLinks: [String] = []
+    /// The inspected link's meeting, when HearYe already has it.
+    @Published private(set) var alreadySaved: SavedRecording?
     private var skippedExistingFile = false
     /// Waiting for disk space; the download starts itself when there is room.
     @Published private(set) var isHeldForSpace = false
@@ -498,6 +501,7 @@ private final class DownloaderModel: ObservableObject {
         errorMessage = nil
         didFail = false
         probe = nil
+        alreadySaved = nil
         hasSavedCurrentLink = false
 
         let trimmed = sanitizeURLText(urlText)
@@ -533,11 +537,12 @@ private final class DownloaderModel: ObservableObject {
             do {
                 let result = try await SourceResolver().resolve(inputURL)
                 try Task.checkCancellation()
-                let titled = await self?.resolveTitleIfNeeded(result) ?? result
+                let titled = await Self.titled(result)
                 try Task.checkCancellation()
 
                 guard let self, self.inspectionToken == token else { return }
                 probe = titled
+                alreadySaved = MeetingWatcher.alreadySaved(titled)
                 switch titled.confidence {
                 case .confirmed:
                     status = "Found a \(titled.kind.lowercased()) media source."
@@ -587,6 +592,7 @@ private final class DownloaderModel: ObservableObject {
         inspectionTask?.cancel()
         inspectionTask = nil
         probe = nil
+        alreadySaved = nil
         isInspecting = false
         // A new link deserves a fresh auto-title; this previously latched forever after
         // one manual rename and silently reused the old name for every later meeting.
@@ -601,7 +607,7 @@ private final class DownloaderModel: ObservableObject {
             : "Link changed — inspecting…"
     }
 
-    private func resolveTitleIfNeeded(_ result: ProbeResult) async -> ProbeResult {
+    static func titled(_ result: ProbeResult) async -> ProbeResult {
         let placeholderTitles = ["YouTube video", "Public media URL", "Direct media URL", "Granicus meeting"]
         guard placeholderTitles.contains(result.title),
               let ytDlpPath = Self.executable(named: "yt-dlp") else {
@@ -705,6 +711,8 @@ private final class DownloaderModel: ObservableObject {
         didFinishCurrentDownload = false
         observedOutputPath = nil
         currentInfo = MeetingWatcher.recordingInfo(for: probe)
+        currentLinks = [probe.inputURL.absoluteString, probe.downloadURL.absoluteString]
+        alreadySaved = nil
         skippedExistingFile = false
         hasSavedCurrentLink = false
 
@@ -894,6 +902,16 @@ private final class DownloaderModel: ObservableObject {
         process?.terminate()
     }
 
+    /// Shows the earlier recording, or, if it has been moved, the save folder.
+    func showAlreadySaved() {
+        guard let alreadySaved else { return }
+        if FileManager.default.fileExists(atPath: alreadySaved.file) {
+            NSWorkspace.shared.activateFileViewerSelecting([alreadySaved.fileURL])
+        } else {
+            openDownloads()
+        }
+    }
+
     func openDownloads() {
         if let lastOutputURL, FileManager.default.fileExists(atPath: lastOutputURL.path) {
             NSWorkspace.shared.activateFileViewerSelecting([lastOutputURL])
@@ -986,7 +1004,7 @@ private final class DownloaderModel: ObservableObject {
             status = "Saved \(written.lastPathComponent) to \(MeetingWatcher.displayPath(downloadsDirectory))."
             if let currentInfo { RecordingDetails.write(currentInfo, for: written) }
             MeetingWatcher.handOff(written)
-            MacWhisper.track(written)
+            MacWhisper.track(written, links: currentLinks)
             downloadLog.notice("Saved \(written.path, privacy: .public)")
         } else if exitCode == 0 && (skippedExistingFile || !exists) {
             // Exit 0 is not proof anything was written.
@@ -2020,7 +2038,7 @@ private enum MeetingWatcher {
         watcherLog.notice("Watcher saved \(outputURL.lastPathComponent, privacy: .public) for \(channelTitle, privacy: .public)")
         RecordingDetails.write(info, for: outputURL)
         handOff(outputURL)
-        MacWhisper.track(outputURL)
+        MacWhisper.track(outputURL, links: [mediaURL, targetURL])
         return .saved
     }
 
@@ -2857,6 +2875,30 @@ private struct WatcherSectionView: View {
     }
 }
 
+/// "Already saved on Dec. 16, 2026", with a way to see it.
+private struct AlreadySavedView: View {
+    let recording: SavedRecording
+    let show: () -> Void
+
+    var body: some View {
+        let isThere = FileManager.default.fileExists(atPath: recording.file)
+        GroupBox {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "tray.full.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(MeetingWatcher.alreadySavedText(recording)).font(.headline)
+                    Text(isThere ? recording.fileURL.lastPathComponent
+                         : "\(recording.fileURL.lastPathComponent) has been moved or deleted since.")
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                Spacer()
+                Button(isThere ? "Show in Finder" : "Open Folder", action: show)
+            }
+            .padding(4)
+        }
+    }
+}
+
 /// Whether MacWhisper has each recent recording.
 private struct TranscriptsView: View {
     @ObservedObject var model: WatcherModel
@@ -3012,6 +3054,10 @@ private struct ContentView: View {
                 }
             }
 
+            if let saved = model.alreadySaved {
+                AlreadySavedView(recording: saved) { model.showAlreadySaved() }
+            }
+
             GroupBox {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Audio output")
@@ -3109,6 +3155,9 @@ private struct ContentView: View {
                             .disabled(!model.canDownload)
                         Button("Reveal in Finder") { model.openDownloads() }
                             .buttonStyle(.borderedProminent)
+                    } else if model.alreadySaved != nil {
+                        Button("Download again") { model.startDownload() }
+                            .disabled(!model.canDownload)
                     } else {
                         Button("Download audio") { model.startDownload() }
                             .buttonStyle(.borderedProminent)
@@ -3156,6 +3205,9 @@ private struct ContentView: View {
             // Return after a save shows the file rather than silently
             // downloading the same link twice.
             model.openDownloads()
+        } else if model.alreadySaved != nil {
+            // Likewise here; Download again takes a click.
+            model.showAlreadySaved()
         } else if model.canDownload {
             model.startDownload()
         } else if !model.isHeldForSpace {
@@ -3201,6 +3253,18 @@ private enum HearYeMain {
             if let problem = MacWhisper.openByRequest(CommandLine.arguments[index + 1]) {
                 await MeetingWatcher.alert(title: "Not opened", body: problem)
             }
+            return
+        }
+        // Support diagnostic: inspects a link as the window does, and says how
+        // it would be named and whether it's already saved (`--inspect <link>`).
+        if let index = CommandLine.arguments.firstIndex(of: "--inspect"), CommandLine.arguments.count > index + 1,
+           let url = URL(string: CommandLine.arguments[index + 1]) {
+            do {
+                let probe = await DownloaderModel.titled(try await SourceResolver().resolve(url))
+                print("title: \(probe.title)")
+                print("name: \(sanitizedBaseName(MeetingWatcher.recordingInfo(for: probe).baseName))")
+                print(MeetingWatcher.alreadySaved(probe).map { "\(MeetingWatcher.alreadySavedText($0)): \($0.file)" } ?? "not saved before")
+            } catch { print(error.localizedDescription) }
             return
         }
         // Support diagnostic: how a recording would be named
@@ -4278,10 +4342,36 @@ extension MeetingWatcher {
         return info
     }
 
+    static func alreadySavedText(_ recording: SavedRecording) -> String {
+        let style = Date.FormatStyle(locale: Locale(identifier: "en_US")).month(.wide).day().year()
+        return "Already saved on \(recording.savedAt.formatted(style))"
+    }
+
+    /// The recording HearYe already made of this link's meeting. Recordings
+    /// from before HearYe kept a list are recognized by their old name, but
+    /// only when the title is dated: "BOS Meeting" could be any week's.
+    static func alreadySaved(_ probe: ProbeResult) -> SavedRecording? {
+        if let known = RecordingStore.saved(from: [probe.inputURL.absoluteString, probe.downloadURL.absoluteString]) { return known }
+        // The same meeting from another address (a county's podcast file and
+        // its web player) has the same date, board and name.
+        let info = recordingInfo(for: probe)
+        let name = sanitizedBaseName(info.baseName)
+        if info.date != nil, info.board != nil, let known = RecordingStore.all().first(where: { $0.name == name }) { return known }
+        guard RecordingInfo.date(in: probe.title) != nil else { return nil }
+        let folder = outputDirectory()
+        for ext in ["m4a", "wav"] {
+            let file = folder.appendingPathComponent("\(sanitizedBaseName(probe.title)).\(ext)")
+            if let made = (try? file.resourceValues(forKeys: [.creationDateKey]))?.creationDate {
+                return SavedRecording(file: file.path, savedAt: made, transcript: .untracked)
+            }
+        }
+        return nil
+    }
+
     private static func source(of probe: ProbeResult, state: WatcherState) -> WatchedChannel? {
         let watched = state.channels
         let all = watched + bundledSources.filter { preset in !watched.contains { $0.channelId == preset.channelId } }
-        if let id = youTubeID(in: probe.inputURL) {
+        if let id = LinkKey.youTubeID(in: probe.inputURL) {
             // A playlist names the board on a channel that many boards share.
             return watched.first { $0.sourceKind == "playlist" && state.seen[$0.channelId]?.contains(id) == true }
                 ?? all.first { $0.channelId == probe.channelID }
@@ -4300,23 +4390,6 @@ extension MeetingWatcher {
             [channel.url, channel.feedURL, channel.agendaURL].contains { site($0.flatMap { URL(string: $0) }) == mine }
         }
         return matching.count == 1 ? matching[0] : nil
-    }
-
-    /// The video id in any form of YouTube link.
-    static func youTubeID(in url: URL) -> String? {
-        guard let host = url.host?.lowercased() else { return nil }
-        let parts = url.pathComponents.filter { $0 != "/" }
-        var id: String?
-        if host == "youtu.be" {
-            id = parts.first
-        } else if host == "youtube.com" || host.hasSuffix(".youtube.com") || host.hasSuffix("youtube-nocookie.com") {
-            if let first = parts.first, ["live", "embed", "shorts", "v"].contains(first) {
-                id = parts.dropFirst().first
-            } else {
-                id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "v" }?.value
-            }
-        }
-        return id.flatMap { $0.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) == nil ? nil : $0 }
     }
 
     // MARK: Saving

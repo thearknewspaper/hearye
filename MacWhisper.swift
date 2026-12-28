@@ -261,9 +261,9 @@ enum MacWhisper {
     }
 
     /// Notes a finished recording and starts watching for its transcript.
-    static func track(_ file: URL) {
+    static func track(_ file: URL, links: [String]) {
         let follow = follows(file)
-        var recording = SavedRecording(file: file.path, savedAt: Date(), transcript: follow ? .waiting : .untracked)
+        var recording = SavedRecording(file: file.path, savedAt: Date(), transcript: follow ? .waiting : .untracked, links: links.map(LinkKey.of))
         if let audio = try? AVAudioFile(forReading: file), audio.fileFormat.sampleRate > 0 {
             recording.duration = Double(audio.length) / audio.fileFormat.sampleRate
         }
