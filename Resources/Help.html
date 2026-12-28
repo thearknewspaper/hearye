@@ -52,7 +52,7 @@
 <ol>
   <li>Paste, type or drag a link into the box: a YouTube video, a Granicus meeting page, Vimeo, Zoom recording, or a direct audio/video file.</li>
   <li>HearYe inspects it automatically and shows the title it found.</li>
-  <li>Optionally rename the file, pick a format, then click <b>Download audio</b> (or press Return).</li>
+  <li>It suggests a name with the date, board and meeting. Optionally change it, pick a format, then click <b>Download audio</b> (or press Return).</li>
 </ol>
 <p>A long meeting takes a minute or two to convert after downloading. The file appears in your save folder only once it's finished, so a transcription app watching that folder never grabs half a file.</p>
 
@@ -110,6 +110,9 @@
 <p>HearYe reads MacWhisper's settings, without changing them, and says under "Saved to" what needs fixing. If it can't tell whether a setting is on, it says that instead.</p>
 <h3>Knowing when a transcript is ready</h3>
 <p>After saving a recording, HearYe looks for it in MacWhisper's library and alerts you: <b>Transcript ready</b>, or <b>MacWhisper missed this</b> if MacWhisper has been open long enough and never took the file. A long meeting gets longer before HearYe calls it missed. <b>Open in MacWhisper</b> hands over the file; HearYe never does that on its own.</p>
+<h3>File names</h3>
+<p>Recordings are named like agenda folders: <code>2026-12-15 City of Belvedere - Planning Commission Meeting.m4a</code>. The date comes from the recording's title, or from the day a live stream aired; if neither says, the name has no date. Files saved by earlier versions keep their names.</p>
+<p>Beside each is a small file ending in <code>.details.json</code> with the board, date, source link and agenda folder. It's text, so a transcription app ignores it. You can delete it.</p>
 <p>Files keep the source's audio quality and channels. A 69-minute meeting is about 125 MB.</p>
 
 <h2 id="updates">Updates</h2>

@@ -92,6 +92,10 @@ private struct ProbeResult {
     let kind: String
     let detail: String
     var confidence: ProbeConfidence
+    /// The YouTube channel, and the day a live stream aired (yyyy-MM-dd).
+    var channelID: String?
+    var channelName: String?
+    var broadcast: String?
 }
 
 private enum ResolverError: LocalizedError {
@@ -467,6 +471,7 @@ private final class DownloaderModel: ObservableObject {
     private var wasCancelled = false
     private var didFinishCurrentDownload = false
     private var observedOutputPath: String?
+    private var currentInfo: RecordingInfo?
     private var skippedExistingFile = false
     /// Waiting for disk space; the download starts itself when there is room.
     @Published private(set) var isHeldForSpace = false
@@ -542,7 +547,7 @@ private final class DownloaderModel: ObservableObject {
                     status = "Link accepted — yt-dlp will resolve it when you download."
                 }
                 if !hasManualFilename {
-                    applyAutomaticFilename(titled.title)
+                    applyAutomaticFilename(titled)
                 }
             } catch is CancellationError {
                 return
@@ -609,7 +614,7 @@ private final class DownloaderModel: ObservableObject {
             "--no-warnings",
             "--skip-download",
             "--socket-timeout", "15",
-            "--get-title"
+            "--print", "%(channel_id)s\t%(channel)s\t%(release_timestamp)s\t%(title)s"
         ]
         if let denoPath = Self.executable(named: "deno") {
             arguments += ["--js-runtimes", "deno:\(denoPath)"]
@@ -624,18 +629,24 @@ private final class DownloaderModel: ObservableObject {
         }
         arguments += ["--", probeTarget]
 
-        guard let title = await Self.runTitleProbe(executable: ytDlpPath, arguments: arguments) else {
+        guard let line = await Self.runTitleProbe(executable: ytDlpPath, arguments: arguments) else {
             return result
         }
+        // Title last, so a tab in it can't shift the others. "NA" = not given.
+        let fields = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 4, !fields[3].isEmpty else { return result }
 
         return ProbeResult(
             inputURL: result.inputURL,
             downloadURL: result.downloadURL,
             refererURL: result.refererURL,
-            title: title,
+            title: fields[3],
             kind: result.kind,
             detail: result.detail,
-            confidence: result.confidence == .confirmed ? .confirmed : .likely
+            confidence: result.confidence == .confirmed ? .confirmed : .likely,
+            channelID: fields[0] == "NA" ? nil : fields[0],
+            channelName: fields[1] == "NA" ? nil : fields[1],
+            broadcast: Double(fields[2]).map { MeetingWatcher.dayStamp.string(from: Date(timeIntervalSince1970: $0)) }
         )
     }
 
@@ -693,6 +704,7 @@ private final class DownloaderModel: ObservableObject {
         wasCancelled = false
         didFinishCurrentDownload = false
         observedOutputPath = nil
+        currentInfo = MeetingWatcher.recordingInfo(for: probe)
         skippedExistingFile = false
         hasSavedCurrentLink = false
 
@@ -972,6 +984,7 @@ private final class DownloaderModel: ObservableObject {
             errorMessage = nil
             didFail = false
             status = "Saved \(written.lastPathComponent) to \(MeetingWatcher.displayPath(downloadsDirectory))."
+            if let currentInfo { RecordingDetails.write(currentInfo, for: written) }
             MeetingWatcher.handOff(written)
             MacWhisper.track(written)
             downloadLog.notice("Saved \(written.path, privacy: .public)")
@@ -1024,14 +1037,14 @@ private final class DownloaderModel: ObservableObject {
     }
 
     private func uniqueBaseName(_ base: String, extension ext: String, in directory: URL) -> String {
-        uniqueAudioBaseName(base, extension: ext, in: directory)
+        uniqueRecordingBaseName(base, extension: ext, in: directory)
     }
 
-    private func applyAutomaticFilename(_ title: String) {
+    private func applyAutomaticFilename(_ probe: ProbeResult) {
         let placeholderTitles = ["YouTube video", "Public media URL", "Direct media URL", "Granicus meeting"]
-        let automaticTitle = placeholderTitles.contains(title)
+        let automaticTitle = placeholderTitles.contains(probe.title)
             ? "meeting-audio-\(Self.filenameDate())"
-            : title
+            : MeetingWatcher.recordingInfo(for: probe).baseName
         isApplyingAutomaticFilename = true
         filename = safeBaseName(automaticTitle)
         isApplyingAutomaticFilename = false
@@ -1090,6 +1103,20 @@ private func uniqueAudioBaseName(_ base: String, extension ext: String, in direc
         index += 1
     }
     return "\(base)-\(filenameDatestamp())"
+}
+
+/// Like `uniqueAudioBaseName`, and clear of details files too, which can stay
+/// behind when their audio is moved.
+private func uniqueRecordingBaseName(_ base: String, extension ext: String, in directory: URL) -> String {
+    var name = uniqueAudioBaseName(base, extension: ext, in: directory)
+    var index = 2
+    while index < 1000,
+          FileManager.default.fileExists(atPath: directory.appendingPathComponent(name + RecordingDetails.suffix).path)
+            || FileManager.default.fileExists(atPath: directory.appendingPathComponent("\(name).\(ext)").path) {
+        name = "\(base) (\(index))"
+        index += 1
+    }
+    return name
 }
 
 private func filenameDatestamp() -> String {
@@ -1894,16 +1921,19 @@ private enum MeetingWatcher {
     /// live, or freshly ended stays unseen and is retried next cycle. The
     /// publish time comes from the same lookup, for the playlist backlog
     /// check; nil when YouTube does not say.
-    static func videoStatus(videoId: String) -> (liveStatus: String, published: Date?)? {
+    static func videoStatus(videoId: String) -> (liveStatus: String, published: Date?, aired: Date?)? {
         guard let result = ytDlp([
             "--no-warnings", "--skip-download", "--socket-timeout", "20",
-            "--print", "%(live_status)s\t%(timestamp)s",
+            "--print", "%(live_status)s\t%(timestamp)s\t%(release_timestamp)s",
             "--", "https://www.youtube.com/watch?v=\(videoId)"
         ], timeout: 90), result.status == 0,
               let line = result.output.split(whereSeparator: \.isNewline).first else { return nil }
         let fields = line.split(separator: "\t").map(String.init)
         let published = fields.count > 1 ? Double(fields[1]).map(Date.init(timeIntervalSince1970:)) : nil
-        return (fields[0], published)
+        // When a live stream began: the meeting's own day, unlike the day an
+        // edited recording was posted.
+        let aired = fields.count > 2 ? Double(fields[2]).map(Date.init(timeIntervalSince1970:)) : nil
+        return (fields[0], published, aired)
     }
 
     enum DownloadOutcome {
@@ -1915,12 +1945,12 @@ private enum MeetingWatcher {
 
     /// `folder`: the meeting's agenda folder, when it is still there; else
     /// the save folder.
-    static func downloadAudio(mediaURL: String, title: String, channelTitle: String, into folder: URL? = nil) -> DownloadOutcome {
+    static func downloadAudio(mediaURL: String, info: RecordingInfo, channelTitle: String, into folder: URL? = nil) -> DownloadOutcome {
         guard let ffmpegPath = bundledExecutable(named: "ffmpeg") else { return .failed }
         let downloads = folder ?? outputDirectory()
         if let free = DiskSpace.shortage(at: downloads) { return .noRoom(free) }
         try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
-        let base = uniqueAudioBaseName(sanitizedBaseName(title), extension: "m4a", in: downloads)
+        let base = uniqueRecordingBaseName(sanitizedBaseName(info.baseName), extension: "m4a", in: downloads)
         let outputURL = downloads.appendingPathComponent("\(base).m4a")
         launchTranscriber()
 
@@ -1933,7 +1963,7 @@ private enum MeetingWatcher {
 
         // Report which meeting is being fetched and how far along it is; the
         // window shows this when it happens to be open.
-        var progress = WatcherProgress(phase: "downloading", channel: channelTitle, title: title)
+        var progress = WatcherProgress(phase: "downloading", channel: channelTitle, title: info.title)
         writeProgress(progress)
         let percentRegex = try? NSRegularExpression(pattern: #"\[download\]\s+([\d.]+)%"#)
         var lastWritten = -1.0
@@ -1988,6 +2018,7 @@ private enum MeetingWatcher {
             return .failed
         }
         watcherLog.notice("Watcher saved \(outputURL.lastPathComponent, privacy: .public) for \(channelTitle, privacy: .public)")
+        RecordingDetails.write(info, for: outputURL)
         handOff(outputURL)
         MacWhisper.track(outputURL)
         return .saved
@@ -2122,10 +2153,12 @@ private enum MeetingWatcher {
             var heldCount = 0
             for entry in fresh {
                 var canDownload = true
+                var aired: Date?
                 if channel.isYouTube {
                     // A YouTube meeting shows up the moment the stream is
                     // scheduled; only a finished recording is worth fetching.
                     let status = videoStatus(videoId: entry.id)
+                    aired = status?.aired
                     switch status?.liveStatus {
                     case "is_upcoming", "is_live", "post_live":
                         continue  // next cycle gets it
@@ -2154,7 +2187,10 @@ private enum MeetingWatcher {
                 // still in the save folder; otherwise in the save folder itself.
                 let meetingFolder = agendaFolder(for: entry.title, channel: channel, state: state)
                 let outcome = canDownload
-                    ? downloadAudio(mediaURL: mediaURL, title: entry.title, channelTitle: channel.title, into: meetingFolder) : .failed
+                    ? downloadAudio(mediaURL: mediaURL,
+                                    info: recordingInfo(title: entry.title, source: mediaURL, channel: channel, aired: aired,
+                                                        folder: meetingFolder, state: state),
+                                    channelTitle: channel.title, into: meetingFolder) : .failed
                 if case .noRoom(let free) = outcome {
                     // Left unseen and uncounted, so the next check retries it.
                     held.append(entry.title)
@@ -3165,6 +3201,15 @@ private enum HearYeMain {
             if let problem = MacWhisper.openByRequest(CommandLine.arguments[index + 1]) {
                 await MeetingWatcher.alert(title: "Not opened", body: problem)
             }
+            return
+        }
+        // Support diagnostic: how a recording would be named
+        // (`HearYe --name <title> [<board>]`).
+        if let index = CommandLine.arguments.firstIndex(of: "--name"), CommandLine.arguments.count > index + 1 {
+            let title = CommandLine.arguments[index + 1]
+            print(sanitizedBaseName(RecordingInfo(
+                title: title, board: CommandLine.arguments.count > index + 2 ? CommandLine.arguments[index + 2] : nil,
+                date: RecordingInfo.date(in: title), source: "").baseName))
             return
         }
         // Support diagnostic: the setup check, in words.
@@ -4195,6 +4240,83 @@ extension MeetingWatcher {
             return wa != wb ? wa < wb : (a.start ?? .distantPast) < (b.start ?? .distantPast)
         }
         return best.map { URL(fileURLWithPath: $0.folder, isDirectory: true) }
+    }
+
+    // MARK: Naming recordings
+
+    /// A watched recording's board and date. The date is the title's; else
+    /// the day it aired live; else its agenda folder's.
+    static func recordingInfo(title: String, source: String, channel: WatchedChannel, aired: Date?,
+                              folder: URL?, state: WatcherState) -> RecordingInfo {
+        let title = decodeEntities(title)
+        var info = RecordingInfo(title: title, board: channel.title, source: source, agendaFolder: folder?.path)
+        if let date = RecordingInfo.date(in: title) {
+            (info.date, info.dateFrom) = (date, "title")
+        } else if let aired {
+            (info.date, info.dateFrom) = (dayStamp.string(from: aired), "broadcast")
+        } else if let folder, let record = (state.agendas ?? [:]).values.first(where: { $0.folder == folder.path }), !record.date.isEmpty {
+            (info.date, info.dateFrom) = (record.date, "agenda folder")
+        }
+        return info
+    }
+
+    /// The same for a pasted link. The board is the watched or ready-made
+    /// source it belongs to, else the YouTube channel's name, else unknown.
+    static func recordingInfo(for probe: ProbeResult) -> RecordingInfo {
+        let state = loadState()
+        let link = probe.inputURL.absoluteString
+        let title = decodeEntities(probe.title)
+        let channel = source(of: probe, state: state)
+        var info = RecordingInfo(title: title, board: channel?.title ?? probe.channelName, source: link)
+        if let date = RecordingInfo.date(in: title) {
+            (info.date, info.dateFrom) = (date, "title")
+            // Only with a date in the title: without one the folder is a guess.
+            if let channel { info.agendaFolder = agendaFolder(for: title, channel: channel, state: state)?.path }
+        } else if let aired = probe.broadcast {
+            (info.date, info.dateFrom) = (aired, "broadcast")
+        }
+        return info
+    }
+
+    private static func source(of probe: ProbeResult, state: WatcherState) -> WatchedChannel? {
+        let watched = state.channels
+        let all = watched + bundledSources.filter { preset in !watched.contains { $0.channelId == preset.channelId } }
+        if let id = youTubeID(in: probe.inputURL) {
+            // A playlist names the board on a channel that many boards share.
+            return watched.first { $0.sourceKind == "playlist" && state.seen[$0.channelId]?.contains(id) == true }
+                ?? all.first { $0.channelId == probe.channelID }
+        }
+        // Elsewhere, the one source on that site; two would be a guess.
+        // Granicus hosts every board of a county, so there the archive (view)
+        // has to match too.
+        func site(_ url: URL?) -> String? {
+            guard let url, let host = url.host?.lowercased() else { return nil }
+            guard isGranicusHost(host) else { return host }
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "view_id" }?.value.map { "\(host) \($0)" }
+        }
+        guard let mine = site(probe.inputURL) else { return nil }
+        let matching = all.filter { channel in
+            [channel.url, channel.feedURL, channel.agendaURL].contains { site($0.flatMap { URL(string: $0) }) == mine }
+        }
+        return matching.count == 1 ? matching[0] : nil
+    }
+
+    /// The video id in any form of YouTube link.
+    static func youTubeID(in url: URL) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        var id: String?
+        if host == "youtu.be" {
+            id = parts.first
+        } else if host == "youtube.com" || host.hasSuffix(".youtube.com") || host.hasSuffix("youtube-nocookie.com") {
+            if let first = parts.first, ["live", "embed", "shorts", "v"].contains(first) {
+                id = parts.dropFirst().first
+            } else {
+                id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "v" }?.value
+            }
+        }
+        return id.flatMap { $0.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) == nil ? nil : $0 }
     }
 
     // MARK: Saving

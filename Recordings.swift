@@ -92,3 +92,114 @@ enum DiskSpace {
 
     static func text(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 }
+
+/// What is known about a recording before it's downloaded: enough to name it
+/// and to write its details file.
+struct RecordingInfo {
+    /// The source's own title, untouched.
+    var title: String
+    var board: String?
+    /// yyyy-MM-dd of the meeting; nil when nothing says.
+    var date: String?
+    /// Where the date came from: "title", "broadcast" or "agenda folder".
+    var dateFrom: String?
+    /// The page or file the recording came from.
+    var source: String
+    var agendaFolder: String?
+
+    /// "2026-12-15 City of Belvedere - Planning Commission Meeting", the way
+    /// agenda folders are named. Whatever isn't known is left out.
+    var baseName: String {
+        var name = Self.titleWithoutDate(title)
+        if name.isEmpty { name = "Meeting" }
+        // "Civilian Oversight Commission Meeting" already says the board.
+        if let board, name.range(of: "(?<![\\p{L}\\p{N}])\(NSRegularExpression.escapedPattern(for: board))(?![\\p{L}\\p{N}])",
+                                 options: [.regularExpression, .caseInsensitive]) == nil {
+            name = "\(board) - \(name)"
+        }
+        return date.map { "\($0) \(name)" } ?? name
+    }
+
+    // MARK: Dates in titles
+
+    private static let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    /// Month name, ISO, then numeric in U.S. order; the last takes 2- or
+    /// 4-digit years.
+    private static let patterns = [
+        #"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b"#,
+        #"\b(\d{4})-(\d{1,2})-(\d{1,2})\b"#,
+        #"(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})(?![\d/.-]*\d)"#,
+    ]
+
+    /// The first real date in a title and where it sits.
+    private static func find(in title: String) -> (date: String, range: Range<String.Index>)? {
+        for (index, pattern) in patterns.enumerated() {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { continue }
+            for match in regex.matches(in: title, range: NSRange(title.startIndex..., in: title)) {
+                let part = (1...3).compactMap { Range(match.range(at: $0), in: title).map { String(title[$0]).lowercased() } }
+                guard part.count == 3, let whole = Range(match.range, in: title) else { continue }
+                let year, month, day: Int?
+                switch index {
+                case 0: (year, month, day) = (Int(part[2]), months.firstIndex(of: part[0]).map { $0 + 1 }, Int(part[1]))
+                case 1: (year, month, day) = (Int(part[0]), Int(part[1]), Int(part[2]))
+                default: (year, month, day) = (Int(part[2]).map { $0 < 100 ? 2000 + $0 : $0 }, Int(part[0]), Int(part[1]))
+                }
+                guard let year, let month, let day, (1990...2099).contains(year) else { continue }
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = TimeZone(identifier: "UTC")!
+                let real = DateComponents(calendar: calendar, year: year, month: month, day: day)
+                guard real.isValidDate else { continue }
+                return (String(format: "%04d-%02d-%02d", year, month, day), whole)
+            }
+        }
+        return nil
+    }
+
+    static func date(in title: String) -> String? { find(in: title)?.date }
+
+    /// The title less its date, the weekday before it and the punctuation
+    /// that joined them.
+    static func titleWithoutDate(_ title: String) -> String {
+        var text = title
+        if let found = find(in: title) {
+            let before = String(title[..<found.range.lowerBound])
+                .replacingOccurrences(of: #"(?i)\b(mon|tues|wednes|thurs|fri|satur|sun)day,?\s*$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"[\s\-–—:,|(\[]+$"#, with: "", options: .regularExpression)
+            let after = String(title[found.range.upperBound...])
+                .replacingOccurrences(of: #"^[\s\-–—:,|)\]]+"#, with: "", options: .regularExpression)
+            text = before.isEmpty || after.isEmpty ? before + after : "\(before) - \(after)"
+        }
+        return text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " -–—:,|"))
+    }
+}
+
+/// The small file beside each recording that says what it is, for matching a
+/// transcript to its meeting. JSON, so nothing watching for audio takes it.
+struct RecordingDetails: Codable {
+    var audio: String
+    var title: String
+    var board: String?
+    var date: String?
+    var dateFrom: String?
+    var source: String
+    var agendaFolder: String?
+    var savedAt: Date
+
+    static let suffix = ".details.json"
+
+    static func url(for audio: URL) -> URL {
+        audio.deletingLastPathComponent().appendingPathComponent(audio.deletingPathExtension().lastPathComponent + suffix)
+    }
+
+    /// Written after the audio is in place, never over a file already there.
+    static func write(_ info: RecordingInfo, for audio: URL) {
+        let details = RecordingDetails(audio: audio.lastPathComponent, title: info.title, board: info.board, date: info.date,
+                                       dateFrom: info.dateFrom, source: info.source, agendaFolder: info.agendaFolder, savedAt: Date())
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(details) else { return }
+        try? data.write(to: url(for: audio), options: .withoutOverwriting)
+    }
+}
