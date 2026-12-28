@@ -1016,9 +1016,18 @@ private final class DownloaderModel: ObservableObject {
                 : "yt-dlp reported success but no audio file was written to \(MeetingWatcher.displayPath(downloadsDirectory))."
             downloadLog.error("Exit 0 but no output at \(written.path, privacy: .public)")
         } else if DiskSpace.ranOut(errorMessage ?? "") {
-            // The disk filled partway.
+            // The disk filled partway. Hold only if it's still short now that
+            // the partial file is gone; otherwise this recording needs more
+            // than the usual allowance, and resuming would fill it again.
             cleanUpPartialFiles(for: expected)
-            holdForSpace(free: DiskSpace.free(at: downloadsDirectory) ?? 0)
+            if let free = DiskSpace.shortage(at: downloadsDirectory, wav: format == .wav) {
+                holdForSpace(free: free)
+            } else {
+                progress = nil
+                didFail = true
+                status = "Download failed."
+                errorMessage = "The disk filled up partway through, so this recording needs more room than usual. Free up more space and try again."
+            }
         } else {
             progress = nil
             didFail = true
@@ -2031,8 +2040,13 @@ private enum MeetingWatcher {
         guard let result, result.status == 0,
               FileManager.default.fileExists(atPath: outputURL.path) else {
             watcherLog.error("Watcher download failed for \(mediaURL, privacy: .public): \(result?.output.suffix(300) ?? "yt-dlp missing", privacy: .public)")
-            // The disk filled partway: wait for room, like any other hold.
-            if let result, DiskSpace.ranOut(result.output) { return .noRoom(DiskSpace.free(at: downloads) ?? 0) }
+            // The disk filled partway: wait for room, like any other hold. If
+            // there's room again once the partial file is gone, it counts as a
+            // try, or every check would fill the disk again.
+            if let result, DiskSpace.ranOut(result.output) {
+                if let staging { try? FileManager.default.removeItem(at: staging) }
+                if let free = DiskSpace.shortage(at: downloads) { return .noRoom(free) }
+            }
             return .failed
         }
         watcherLog.notice("Watcher saved \(outputURL.lastPathComponent, privacy: .public) for \(channelTitle, privacy: .public)")

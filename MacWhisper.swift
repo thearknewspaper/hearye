@@ -363,7 +363,7 @@ extension MacWhisper {
         }
         let place = "“\(saveFolder.lastPathComponent)”"
         guard let settings = settings(), let folders = watchedFolders(settings) else {
-            return [SetupNote(level: .unconfirmed, text: "HearYe couldn't read MacWhisper's settings. In MacWhisper ▸ Settings ▸ Watched Folders, check that \(place) is listed and that Watch subfolders is on.")]
+            return [SetupNote(level: .unconfirmed, text: "HearYe couldn't read MacWhisper's settings. In MacWhisper ▸ Settings ▸ Watched Folders, check that \(place) is listed and that Folder Depth is at least 1 layer deep.")]
         }
         let mine = parts(saveFolder.path)
         let covering = folders.filter { mine.starts(with: parts($0.path)) }
@@ -381,15 +381,16 @@ extension MacWhisper {
         let needed = mine.count - parts(best.path).count + (subfolders ? 1 : 0)
         if needed > 0 {
             let raw = settings["watchFolderSubfolderDepth"]
-            let depth = (raw as? Int) ?? (raw as? String).flatMap { Int($0.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))) }
+            // MacWhisper saves nothing until this is changed, and shows "No Subfolders".
+            let depth = raw == nil ? 0 : (raw as? Int) ?? (raw as? String).flatMap { Int($0.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))) }
             let why = subfolders ? "HearYe puts a recording in its meeting's agenda folder when there is one, and MacWhisper would miss it there."
                                  : "HearYe's save folder is inside a folder MacWhisper watches."
             if let depth, depth >= needed {
                 // Covered.
             } else if let depth, depth >= 0 {
-                notes.append(SetupNote(level: .fix, text: "MacWhisper looks set to \(depth == 0 ? "skip subfolders" : "watch too few levels of subfolders"). \(why) In MacWhisper ▸ Settings ▸ Watched Folders, turn on Watch subfolders\(depth == 0 ? "" : " for \(needed) levels")."))
+                notes.append(SetupNote(level: .fix, text: "MacWhisper looks set to \(depth == 0 ? "skip subfolders" : "watch too few layers of subfolders"). \(why) In MacWhisper ▸ Settings ▸ Watched Folders, set Folder Depth to \(needed) \(needed == 1 ? "layer" : "layers") deep."))
             } else {
-                notes.append(SetupNote(level: .unconfirmed, text: "HearYe couldn't confirm whether MacWhisper watches subfolders. \(why) Check that Watch subfolders is on in MacWhisper ▸ Settings ▸ Watched Folders."))
+                notes.append(SetupNote(level: .unconfirmed, text: "HearYe couldn't confirm whether MacWhisper watches subfolders. \(why) In MacWhisper ▸ Settings ▸ Watched Folders, check that Folder Depth is at least \(needed) \(needed == 1 ? "layer" : "layers") deep."))
             }
         }
         if settings["automaticallyTranscribeWatchFolder"] as? Bool == false {
