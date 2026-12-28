@@ -98,8 +98,18 @@
 <p class="tip">Not working for your city's system (eScribe, a city-run video site)? Paste a single meeting link into the download box first. If that works, use <b>Help ▸ Report a Problem…</b> to ask for that system to be supported for watching.</p>
 
 <h2 id="output">Where audio goes</h2>
-<p>By default, <code>~/Downloads</code>. Click <b>Change…</b> beside "Saved to" to pick any folder; downloads and watched meetings both use it. Point a transcription app's watch folder (MacWhisper, for example) at the same place.</p>
+<p>By default, <code>~/Downloads</code>. Click <b>Change…</b> beside "Saved to" to pick any folder; downloads and watched meetings both use it.</p>
 <p><b>Choose App…</b> opens each new file in an app of your choice as soon as it's saved.</p>
+<h3>Setting up MacWhisper</h3>
+<p>MacWhisper can transcribe each recording as it arrives. In <b>MacWhisper ▸ Settings ▸ Watched Folders</b>:</p>
+<ol>
+  <li>Add the folder HearYe saves to.</li>
+  <li>Turn on <b>Watch subfolders</b>. HearYe puts a recording inside its meeting's agenda folder when there is one, and MacWhisper won't see it there otherwise.</li>
+</ol>
+<p>Keep MacWhisper open. It skips a recording that arrives while it's closed, and doesn't go back for it later. Don't also pick MacWhisper under <b>Choose App…</b>, or each recording could be transcribed twice.</p>
+<p>HearYe reads MacWhisper's settings, without changing them, and says under "Saved to" what needs fixing. If it can't tell whether a setting is on, it says that instead.</p>
+<h3>Knowing when a transcript is ready</h3>
+<p>After saving a recording, HearYe looks for it in MacWhisper's library and alerts you: <b>Transcript ready</b>, or <b>MacWhisper missed this</b> if MacWhisper has been open long enough and never took the file. A long meeting gets longer before HearYe calls it missed. <b>Open in MacWhisper</b> hands over the file; HearYe never does that on its own.</p>
 <p>Files keep the source's audio quality and channels. A 69-minute meeting is about 125 MB.</p>
 
 <h2 id="updates">Updates</h2>

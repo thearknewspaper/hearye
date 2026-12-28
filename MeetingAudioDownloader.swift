@@ -1298,6 +1298,14 @@ private enum MeetingWatcher {
         try? task.run()
     }
 
+    /// The setup check's lines for the window. The public edition says nothing
+    /// about MacWhisper on a Mac without it.
+    static func setupNotes(_ state: WatcherState) -> [MacWhisper.SetupNote] {
+        guard MacWhisper.isInstalled || !AppIdentity.isPublic else { return [] }
+        let opens = state.openWithApp.flatMap { Bundle(path: $0)?.bundleIdentifier } == MacWhisper.bundleID
+        return MacWhisper.setupNotes(saveFolder: outputDirectory(for: state), subfolders: state.saveAgendas ?? true, opensInMacWhisper: opens)
+    }
+
     static var stateURL: URL { stateDirectory.appendingPathComponent("watcher.json") }
 
     static func loadState() -> WatcherState {
@@ -2252,6 +2260,7 @@ private final class WatcherModel: ObservableObject {
                     self.progress = live
                 }
                 self.refreshTranscripts()
+                if Date().timeIntervalSince(self.setupCheckedAt) > 10 { self.refreshSetup() }
             }
         }
     }
@@ -2260,11 +2269,21 @@ private final class WatcherModel: ObservableObject {
     /// Live view of what the watcher process is doing, whether it was started
     /// by Check now or by the schedule; nil when nothing is happening.
     @Published private(set) var progress: WatcherProgress?
+    /// Whether MacWhisper is set up to pick up what HearYe saves.
+    @Published private(set) var setupNotes: [MacWhisper.SetupNote] = []
+    private var setupCheckedAt = Date.distantPast
     /// Recent recordings whose transcripts are being looked for.
     @Published private(set) var transcripts: [SavedRecording] = []
     private var transcriptsStamp: Date?
     @Published private(set) var noticeText: String?
     @Published private(set) var noticeIsError = false
+
+    /// Reads MacWhisper's settings again, so a fix there shows here in seconds.
+    private func refreshSetup() {
+        setupCheckedAt = Date()
+        let notes = MeetingWatcher.setupNotes(state)
+        if notes != setupNotes { setupNotes = notes }
+    }
 
     private func refreshTranscripts() {
         let stamp = RecordingStore.stamp
@@ -2494,6 +2513,7 @@ private final class WatcherModel: ObservableObject {
         merged.watchingSince = merged.watchingSince?.filter { key, _ in state.channels.contains { $0.channelId == key } }
         MeetingWatcher.saveState(merged)
         state = merged
+        refreshSetup()
     }
 
     private func notice(_ text: String, isError: Bool) {
@@ -2920,6 +2940,16 @@ private struct ContentView: View {
                         }
                         Spacer()
                     }
+                    ForEach(watcherModel.setupNotes, id: \.text) { note in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: note.level == .good ? "checkmark.circle.fill"
+                                  : note.level == .fix ? "exclamationmark.triangle.fill" : "questionmark.circle")
+                                .foregroundStyle(note.level == .good ? Color.green : note.level == .fix ? .orange : .secondary)
+                            Text(note.text).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
                 }
                 .padding(4)
             }
@@ -3050,6 +3080,11 @@ private enum HearYeMain {
             if let problem = MacWhisper.openByRequest(CommandLine.arguments[index + 1]) {
                 await MeetingWatcher.alert(title: "Not opened", body: problem)
             }
+            return
+        }
+        // Support diagnostic: the setup check, in words.
+        if CommandLine.arguments.contains("--macwhisper-setup") {
+            for note in MeetingWatcher.setupNotes(MeetingWatcher.loadState()) { print("\(note.level): \(note.text)") }
             return
         }
         // Support diagnostic: what MacWhisper's library says about a file

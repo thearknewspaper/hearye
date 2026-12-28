@@ -262,7 +262,7 @@ enum MacWhisper {
 
     /// Notes a finished recording and starts watching for its transcript.
     static func track(_ file: URL) {
-        let follow = isInstalled && !AppIdentity.isPublic
+        let follow = follows(file)
         var recording = SavedRecording(file: file.path, savedAt: Date(), transcript: follow ? .waiting : .untracked)
         if let audio = try? AVAudioFile(forReading: file), audio.fileFormat.sampleRate > 0 {
             recording.duration = Double(audio.length) / audio.fileFormat.sampleRate
@@ -294,5 +294,118 @@ enum MacWhisper {
         guard (try? task.run()) != nil else { return "HearYe couldn't open MacWhisper." }
         task.waitUntilExit()
         return task.terminationStatus == 0 ? nil : "HearYe couldn't open MacWhisper."
+    }
+}
+
+// MARK: - Setup check
+
+extension MacWhisper {
+    /// One thing the setup check found.
+    struct SetupNote: Equatable {
+        enum Level { case good, fix, unconfirmed }
+        let level: Level
+        let text: String
+    }
+
+    /// MacWhisper's own settings, read-only; nil when there are none to read.
+    static func settings() -> [String: Any]? {
+        if ProcessInfo.processInfo.environment["HEARYE_HOME"] != nil {
+            let file = MeetingWatcherPaths.homeDirectory.appendingPathComponent("Library/Preferences/\(bundleID).plist")
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+        }
+        return UserDefaults.standard.persistentDomain(forName: bundleID)
+    }
+
+    private struct WatchedFolder { let path: String; let isOn: Bool }
+
+    /// nil when the setting is in a form this version doesn't know. No
+    /// setting at all means no folders were ever added.
+    private static func watchedFolders(_ settings: [String: Any]) -> [WatchedFolder]? {
+        guard let raw = settings["watchedFolders"] else { return [] }
+        guard let list = raw as? [Any] else { return nil }
+        var out: [WatchedFolder] = []
+        for item in list {
+            // Each is a JSON string: {"path": …, "isEnabled": …, …}.
+            guard let text = item as? String,
+                  let folder = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+                  let path = folder["path"] as? String, let isOn = folder["isEnabled"] as? Bool else { return nil }
+            out.append(WatchedFolder(path: path, isOn: isOn))
+        }
+        return out
+    }
+
+    private static func parts(_ path: String) -> [String] {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            .map { $0.precomposedStringWithCanonicalMapping.lowercased() }
+    }
+
+    /// Whether a switched-on watched folder holds the save folder or is it.
+    static func watches(_ folder: URL) -> Bool {
+        guard isInstalled, let settings = settings(), let folders = watchedFolders(settings) else { return false }
+        let mine = parts(folder.path)
+        return folders.contains { $0.isOn && mine.starts(with: parts($0.path)) }
+    }
+
+    /// What stands between a saved recording and its transcript, in plain
+    /// words. `subfolders`: recordings can land in a meeting's own folder.
+    static func setupNotes(saveFolder: URL, subfolders: Bool, opensInMacWhisper: Bool) -> [SetupNote] {
+        guard isInstalled else {
+            return [SetupNote(level: .fix, text: "MacWhisper isn't installed on this Mac, so recordings won't be transcribed on their own.")]
+        }
+        let place = "“\(saveFolder.lastPathComponent)”"
+        guard let settings = settings(), let folders = watchedFolders(settings) else {
+            return [SetupNote(level: .unconfirmed, text: "HearYe couldn't read MacWhisper's settings. In MacWhisper ▸ Settings ▸ Watched Folders, check that \(place) is listed and that Watch subfolders is on.")]
+        }
+        let mine = parts(saveFolder.path)
+        let covering = folders.filter { mine.starts(with: parts($0.path)) }
+        guard let best = covering.filter(\.isOn).max(by: { parts($0.path).count < parts($1.path).count }) else {
+            if opensInMacWhisper {
+                return [SetupNote(level: .good, text: "MacWhisper isn't watching \(place), but HearYe opens each recording in it.")]
+            }
+            return [SetupNote(level: .fix, text: covering.isEmpty
+                ? "MacWhisper isn't watching HearYe's save folder. In MacWhisper ▸ Settings ▸ Watched Folders, add \(place)."
+                : "MacWhisper has HearYe's save folder on its list, but switched off. In MacWhisper ▸ Settings ▸ Watched Folders, turn on \(place).")]
+        }
+
+        var notes: [SetupNote] = []
+        // How many levels below the watched folder a recording can be.
+        let needed = mine.count - parts(best.path).count + (subfolders ? 1 : 0)
+        if needed > 0 {
+            let raw = settings["watchFolderSubfolderDepth"]
+            let depth = (raw as? Int) ?? (raw as? String).flatMap { Int($0.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))) }
+            let why = subfolders ? "HearYe puts a recording in its meeting's agenda folder when there is one, and MacWhisper would miss it there."
+                                 : "HearYe's save folder is inside a folder MacWhisper watches."
+            if let depth, depth >= needed {
+                // Covered.
+            } else if let depth, depth >= 0 {
+                notes.append(SetupNote(level: .fix, text: "MacWhisper looks set to \(depth == 0 ? "skip subfolders" : "watch too few levels of subfolders"). \(why) In MacWhisper ▸ Settings ▸ Watched Folders, turn on Watch subfolders\(depth == 0 ? "" : " for \(needed) levels")."))
+            } else {
+                notes.append(SetupNote(level: .unconfirmed, text: "HearYe couldn't confirm whether MacWhisper watches subfolders. \(why) Check that Watch subfolders is on in MacWhisper ▸ Settings ▸ Watched Folders."))
+            }
+        }
+        if settings["automaticallyTranscribeWatchFolder"] as? Bool == false {
+            notes.append(SetupNote(level: .fix, text: "MacWhisper sees new files but waits for you to start them. Turn on its setting to transcribe watched folders automatically."))
+        }
+        if savesNoHistory(settings) {
+            notes.append(SetupNote(level: .fix, text: "MacWhisper isn't saving watched-folder transcripts to its history, so HearYe can't tell you when one is ready."))
+        }
+        if opensInMacWhisper {
+            notes.append(SetupNote(level: .fix, text: "HearYe also opens each recording in MacWhisper, so each could be transcribed twice. Click Don't Open above."))
+        }
+        let confirmed = "MacWhisper is watching \(place)\(needed > 0 && notes.isEmpty ? " and its subfolders" : "")."
+        return [SetupNote(level: .good, text: confirmed)] + notes
+    }
+
+    private static func savesNoHistory(_ settings: [String: Any]) -> Bool {
+        settings["watchFolderSaveTranscriptionsToHistory"] as? Bool == false
+    }
+
+    /// Whether a transcript can be looked for. The Ark's setup is MacWhisper;
+    /// elsewhere, only where it has been pointed at the save folder, so a
+    /// newsroom that uses it by hand isn't told it "missed" anything.
+    static func follows(_ file: URL) -> Bool {
+        guard isInstalled, !(settings().map(savesNoHistory) ?? false) else { return false }
+        return !AppIdentity.isPublic || watches(file.deletingLastPathComponent())
     }
 }
