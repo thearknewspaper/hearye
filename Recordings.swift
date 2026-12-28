@@ -55,3 +55,40 @@ enum RecordingStore {
         (try? FileManager.default.attributesOfItem(atPath: directory.path))?[.modificationDate] as? Date
     }
 }
+
+/// Room on the disk a recording is headed for.
+enum DiskSpace {
+    /// What has to be free before a download starts. A recording's size isn't
+    /// known beforehand: a long meeting's audio is under 1 GB, but some sites
+    /// serve only video, which sits beside the audio while it's converted. WAV
+    /// is about 0.7 GB an hour on top.
+    static func needed(wav: Bool = false) -> Int64 { wav ? 8_000_000_000 : 4_000_000_000 }
+
+    /// Free bytes on `folder`'s disk, counting what macOS would clear for a
+    /// download; nil when the disk doesn't say, which never holds anything.
+    static func free(at folder: URL) -> Int64? {
+        // Tests name a file holding the number, so it can change mid-run.
+        if let file = ProcessInfo.processInfo.environment["HEARYE_FREE_BYTES_FILE"] {
+            return (try? String(contentsOfFile: file, encoding: .utf8)).flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        var place = folder
+        while !FileManager.default.fileExists(atPath: place.path), place.pathComponents.count > 1 { place.deleteLastPathComponent() }
+        place.removeAllCachedResourceValues()
+        guard let values = try? place.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else { return nil }
+        // The first is 0 on disks that don't support it (network, exFAT).
+        if let bytes = values.volumeAvailableCapacityForImportantUsage, bytes > 0 { return bytes }
+        return values.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    /// Free bytes when that's too little to start; nil when there's room.
+    static func shortage(at folder: URL, wav: Bool = false) -> Int64? {
+        guard let free = free(at: folder), free < needed(wav: wav) else { return nil }
+        return free
+    }
+
+    static func ranOut(_ output: String) -> Bool {
+        output.contains("No space left on device") || output.contains("Errno 28")
+    }
+
+    static func text(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+}

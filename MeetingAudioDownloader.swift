@@ -468,6 +468,9 @@ private final class DownloaderModel: ObservableObject {
     private var didFinishCurrentDownload = false
     private var observedOutputPath: String?
     private var skippedExistingFile = false
+    /// Waiting for disk space; the download starts itself when there is room.
+    @Published private(set) var isHeldForSpace = false
+    private var holdTask: Task<Void, Never>?
     private var stagingDirectory: URL?
 
     init() {
@@ -477,13 +480,14 @@ private final class DownloaderModel: ObservableObject {
     var downloadsDirectory: URL { MeetingWatcher.outputDirectory() }
 
     var canDownload: Bool {
-        probe != nil && !isInspecting && !isDownloading
+        probe != nil && !isInspecting && !isDownloading && !isHeldForSpace
     }
 
     // MARK: - Inspection
 
     func inspect() {
         guard !isDownloading else { return }
+        releaseHold()
         autoInspectTask?.cancel()
         inspectionTask?.cancel()
         errorMessage = nil
@@ -573,6 +577,7 @@ private final class DownloaderModel: ObservableObject {
     }
 
     private func invalidateInspectionForURLChange() {
+        releaseHold()
         inspectionToken = UUID()          // orphan any in-flight inspection
         inspectionTask?.cancel()
         inspectionTask = nil
@@ -709,6 +714,11 @@ private final class DownloaderModel: ObservableObject {
             return
         }
 
+        if let free = DiskSpace.shortage(at: directory, wav: format == .wav) {
+            holdForSpace(free: free)
+            return
+        }
+
         // Never reuse an existing name. yt-dlp with --no-overwrites would skip the
         // download, exit 0, and the app would report a save that never happened.
         let baseName = uniqueBaseName(safeBaseName(filename), extension: format.rawValue, in: directory)
@@ -822,6 +832,40 @@ private final class DownloaderModel: ObservableObject {
             didFail = true
             status = "Download did not start."
         }
+    }
+
+    /// Holds the download and looks again every few seconds.
+    private func holdForSpace(free: Int64) {
+        let needed = DiskSpace.needed(wav: format == .wav)
+        isHeldForSpace = true
+        didFail = true
+        progress = nil
+        status = "Waiting for disk space."
+        errorMessage = "Only \(DiskSpace.text(free)) is free, and HearYe waits for \(DiskSpace.text(needed)). Free up space and the download will start by itself."
+        holdTask?.cancel()
+        holdTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self, self.isHeldForSpace else { return }
+                guard DiskSpace.shortage(at: self.downloadsDirectory, wav: self.format == .wav) == nil else { continue }
+                self.isHeldForSpace = false
+                self.startDownload()
+                return
+            }
+        }
+    }
+
+    private func releaseHold() {
+        holdTask?.cancel()
+        holdTask = nil
+        isHeldForSpace = false
+    }
+
+    func cancelHold() {
+        releaseHold()
+        didFail = false
+        errorMessage = nil
+        status = "Download cancelled."
     }
 
     func cancelDownload() {
@@ -940,6 +984,10 @@ private final class DownloaderModel: ObservableObject {
                 ? "yt-dlp skipped this because a file of that name already exists. Rename the file and try again."
                 : "yt-dlp reported success but no audio file was written to \(MeetingWatcher.displayPath(downloadsDirectory))."
             downloadLog.error("Exit 0 but no output at \(written.path, privacy: .public)")
+        } else if DiskSpace.ranOut(errorMessage ?? "") {
+            // The disk filled partway.
+            cleanUpPartialFiles(for: expected)
+            holdForSpace(free: DiskSpace.free(at: downloadsDirectory) ?? 0)
         } else {
             progress = nil
             didFail = true
@@ -1209,6 +1257,8 @@ private struct WatcherState: Codable {
     var saveAgendas: Bool?
     /// meeting key -> what has been saved for that meeting's agenda.
     var agendas: [String: AgendaRecord]?
+    /// Recordings are waiting for disk space, and the reporter has been told.
+    var heldForSpace: Bool?
 }
 
 /// One meeting's saved agenda: the documents already in its folder, and
@@ -1856,11 +1906,19 @@ private enum MeetingWatcher {
         return (fields[0], published)
     }
 
+    enum DownloadOutcome {
+        case saved, failed
+        /// Too little room (free bytes). Not an attempt: it's tried again next
+        /// check.
+        case noRoom(Int64)
+    }
+
     /// `folder`: the meeting's agenda folder, when it is still there; else
     /// the save folder.
-    static func downloadAudio(mediaURL: String, title: String, channelTitle: String, into folder: URL? = nil) -> Bool {
-        guard let ffmpegPath = bundledExecutable(named: "ffmpeg") else { return false }
+    static func downloadAudio(mediaURL: String, title: String, channelTitle: String, into folder: URL? = nil) -> DownloadOutcome {
+        guard let ffmpegPath = bundledExecutable(named: "ffmpeg") else { return .failed }
         let downloads = folder ?? outputDirectory()
+        if let free = DiskSpace.shortage(at: downloads) { return .noRoom(free) }
         try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         let base = uniqueAudioBaseName(sanitizedBaseName(title), extension: "m4a", in: downloads)
         let outputURL = downloads.appendingPathComponent("\(base).m4a")
@@ -1925,12 +1983,14 @@ private enum MeetingWatcher {
         guard let result, result.status == 0,
               FileManager.default.fileExists(atPath: outputURL.path) else {
             watcherLog.error("Watcher download failed for \(mediaURL, privacy: .public): \(result?.output.suffix(300) ?? "yt-dlp missing", privacy: .public)")
-            return false
+            // The disk filled partway: wait for room, like any other hold.
+            if let result, DiskSpace.ranOut(result.output) { return .noRoom(DiskSpace.free(at: downloads) ?? 0) }
+            return .failed
         }
         watcherLog.notice("Watcher saved \(outputURL.lastPathComponent, privacy: .public) for \(channelTitle, privacy: .public)")
         handOff(outputURL)
         MacWhisper.track(outputURL)
-        return true
+        return .saved
     }
 
     // MARK: Alerts
@@ -2005,6 +2065,8 @@ private enum MeetingWatcher {
         defer { writeProgress(WatcherProgress(phase: "idle")) }
 
         var summary: [String] = []
+        var held: [String] = []
+        var roomLeft: Int64 = 0
         for channel in state.channels {
             var fetched: [WatcherEntry]?
             switch channel.sourceKind {
@@ -2057,6 +2119,7 @@ private enum MeetingWatcher {
             let fresh = entries.filter { !seenSet.contains($0.id) }.reversed()  // oldest first
             var savedCount = 0
             var backlogCount = 0
+            var heldCount = 0
             for entry in fresh {
                 var canDownload = true
                 if channel.isYouTube {
@@ -2090,7 +2153,16 @@ private enum MeetingWatcher {
                 // Beside the meeting's agenda documents, if that folder is
                 // still in the save folder; otherwise in the save folder itself.
                 let meetingFolder = agendaFolder(for: entry.title, channel: channel, state: state)
-                if canDownload, downloadAudio(mediaURL: mediaURL, title: entry.title, channelTitle: channel.title, into: meetingFolder) {
+                let outcome = canDownload
+                    ? downloadAudio(mediaURL: mediaURL, title: entry.title, channelTitle: channel.title, into: meetingFolder) : .failed
+                if case .noRoom(let free) = outcome {
+                    // Left unseen and uncounted, so the next check retries it.
+                    held.append(entry.title)
+                    heldCount += 1
+                    roomLeft = free
+                    continue
+                }
+                if case .saved = outcome {
                     seenIDs.append(entry.id)
                     state.attempts.removeValue(forKey: entry.id)
                     savedCount += 1
@@ -2122,7 +2194,17 @@ private enum MeetingWatcher {
             if backlogCount > 0 {
                 line += ", \(backlogCount) older skipped"
             }
+            if heldCount > 0 { line += " (\(heldCount) waiting for disk space)" }
             summary.append(line)
+        }
+
+        // Once per shortage, however many checks it lasts.
+        if held.isEmpty {
+            state.heldForSpace = nil
+        } else if state.heldForSpace != true {
+            state.heldForSpace = true
+            await alert(title: "Not enough disk space",
+                        body: "HearYe is holding \(held.count == 1 ? "a recording" : "\(held.count) recordings"): \(held.joined(separator: ", ")). Only \(DiskSpace.text(roomLeft)) is free, and it waits for \(DiskSpace.text(DiskSpace.needed())). Free up space and HearYe will download \(held.count == 1 ? "it" : "them") at the next check, or click Check now.")
         }
 
         if state.saveAgendas ?? true {
@@ -2981,6 +3063,9 @@ private struct ContentView: View {
                     Spacer()
                     if model.isDownloading {
                         Button("Cancel") { model.cancelDownload() }
+                    } else if model.isHeldForSpace {
+                        ProgressView().controlSize(.small)
+                        Button("Cancel") { model.cancelHold() }
                     } else if model.hasSavedCurrentLink {
                         // The saved file is the payoff now; a re-download is the
                         // rare case and gets the quiet button.
@@ -3037,7 +3122,7 @@ private struct ContentView: View {
             model.openDownloads()
         } else if model.canDownload {
             model.startDownload()
-        } else {
+        } else if !model.isHeldForSpace {
             model.inspect()
         }
     }
