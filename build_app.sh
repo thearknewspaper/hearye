@@ -6,7 +6,7 @@ TARGET_ARCH="${1:-universal}"
 case "$TARGET_ARCH" in
   arm64|x86_64|universal) ;;
   *)
-    echo "Usage: EDITION=ark|public $0 [arm64|x86_64|universal]" >&2
+    echo "Usage: EDITION=ark|public|test $0 [arm64|x86_64|universal]" >&2
     exit 2
     ;;
 esac
@@ -16,17 +16,21 @@ EDITION="${EDITION:-ark}"
 case "$EDITION" in
   ark)    EDITION_DIR="$SCRIPT_DIR/Editions/Ark";    BUNDLE_ID="com.kevin.hearye" ;;
   public) EDITION_DIR="$SCRIPT_DIR/Editions/Public"; BUNDLE_ID="com.kevinhessel.hearye" ;;
-  *) echo "EDITION must be ark or public" >&2; exit 2 ;;
+  # A copy for trying a branch beside the installed app: the Ark edition's
+  # behavior with its own name, bundle ID, settings and watch list, and no
+  # update checks.
+  test)   EDITION_DIR="$SCRIPT_DIR/Editions/Test";   BUNDLE_ID="com.kevin.hearye.test" ;;
+  *) echo "EDITION must be ark, public or test" >&2; exit 2 ;;
 esac
 # Built outside the cloud-synced source tree: Dropbox rewrites files inside a
 # bundle and breaks its code seal, and a launchable copy left here is what
 # people end up double-clicking.
-APP_DIR="/private/tmp/hearye-build/HearYe.app"
+APP_DIR="${HEARYE_BUILD_DIR:-/private/tmp/hearye-build}/HearYe.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 MODULE_CACHE_DIR="${TMPDIR:-/private/tmp}/public-meeting-audio-downloader-swift-modules"
-BUILD_DIR="/private/tmp/hearye-build"
+BUILD_DIR="${HEARYE_BUILD_DIR:-/private/tmp/hearye-build}"
 ARM_MODULE_CACHE_DIR="$BUILD_DIR/arm-modules"
 X86_MODULE_CACHE_DIR="$BUILD_DIR/x86-modules"
 
@@ -67,6 +71,9 @@ esac
 
 cp "$SCRIPT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$CONTENTS_DIR/Info.plist"
+if [[ "$EDITION" == test ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleName HearYe Test" -c "Set :CFBundleDisplayName HearYe Test" "$CONTENTS_DIR/Info.plist"
+fi
 for key in NewsroomEdition NewsroomProjectURL NewsroomRepoURL NewsroomUpdateFeed NewsroomSupportEmail NewsroomUpdateToken; do
   val="$(/usr/libexec/PlistBuddy -c "Print :$key" "$EDITION_DIR/Edition.plist" 2>/dev/null || true)"
   /usr/libexec/PlistBuddy -c "Delete :$key" "$CONTENTS_DIR/Info.plist" 2>/dev/null || true

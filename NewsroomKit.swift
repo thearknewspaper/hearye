@@ -29,7 +29,9 @@ enum AppIdentity {
     static var build: String { info("CFBundleVersion") }
     static var edition: String { info("NewsroomEdition").isEmpty ? "ark" : info("NewsroomEdition") }
     static var isPublic: Bool { edition == "public" }
-    static var editionLabel: String { isPublic ? "Public edition" : "The Ark edition" }
+    /// A branch build for trying out; behaves as the Ark edition.
+    static var isTest: Bool { edition == "test" }
+    static var editionLabel: String { isPublic ? "Public edition" : isTest ? "Test copy" : "The Ark edition" }
     static var projectURL: URL? { url("NewsroomProjectURL") }
     static var repoURL: URL? { url("NewsroomRepoURL") }
     static var updateFeed: URL? { url("NewsroomUpdateFeed") }

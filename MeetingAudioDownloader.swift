@@ -2107,7 +2107,7 @@ private enum WatcherAgent {
             throw NSError(domain: "HearYe", code: 1, userInfo: [NSLocalizedDescriptionKey: "The app bundle has no executable path."])
         }
         let logPath = MeetingWatcher.homeDirectory
-            .appendingPathComponent("Library/Logs/HearYe-watcher.log").path
+            .appendingPathComponent("Library/Logs/\(AppIdentity.name)-watcher.log").path
         let plist: [String: Any] = [
             "Label": label,
             "ProgramArguments": [executable, "--watch-run"],
@@ -2921,7 +2921,7 @@ private struct ContentView: View {
     private var header: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("HearYe")
+                Text(AppIdentity.name)
                     .font(.system(size: 26, weight: .bold))
                 Text("Public meetings, preserved.")
                     .foregroundStyle(.secondary)
@@ -3055,7 +3055,7 @@ private struct HearYeApp: App {
     var body: some Scene {
         // A single window: with WindowGroup, Cmd-N opened rival windows that raced for
         // the same output filename.
-        Window("HearYe", id: "main") {
+        Window(AppIdentity.name, id: "main") {
             ContentView()
                 .onAppear {
                     UpdateChecker.shared.checkInBackgroundIfDue()

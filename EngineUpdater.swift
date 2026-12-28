@@ -45,6 +45,7 @@ import CryptoKit
 
     /// Once a day: refresh, look up the latest, and quietly install it.
     func updateInBackgroundIfDue() {
+        guard !AppIdentity.isTest else { return }
         let key = "engineLastCheck"
         guard Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: key) > 86_400 else { return }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
