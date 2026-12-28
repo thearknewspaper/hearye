@@ -1,4 +1,4 @@
-# HearYe 2.2.1
+# HearYe 2.5
 
 A free Mac app that saves the audio of public meetings for transcription — one
 link at a time, or by watching a newsroom's channels, Granicus archives and
@@ -25,6 +25,18 @@ Apple Silicon, macOS 13 or later.
 
 The differences live in `Editions/<Edition>/` (`Sources.json`, `Edition.plist`);
 build with `EDITION=ark|public`. The two can run side by side.
+
+## What changed in 2.5
+
+- Reads MacWhisper's library and settings, without changing either, to say when
+  a transcript is ready, when MacWhisper missed a recording, and what in its
+  setup needs fixing.
+- Recordings are named by date, board and meeting, with a `.details.json` file
+  beside each. Existing files keep their names.
+- Says when a pasted link's meeting is already saved.
+- Holds a download while disk space is low (under 4 GB free, or 8 GB for WAV).
+
+See [WhatsNew.txt](Resources/WhatsNew.txt) for the versions in between.
 
 ## What changed in 2.2
 

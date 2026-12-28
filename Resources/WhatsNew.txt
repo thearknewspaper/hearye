@@ -1,3 +1,8 @@
+• Transcripts: if you use MacWhisper, HearYe tells you when a recording's transcript is ready, or that MacWhisper missed it, with a button to open it there.
+• Under "Saved to," HearYe checks whether MacWhisper is set up to pick up your recordings and says what to fix. It only reads MacWhisper's settings.
+• Recordings are named by date, board and meeting, and each gets a small details file with its source link. Files you already have keep their names.
+• Paste a link to a meeting you already have and HearYe says when you saved it.
+• When disk space is low, HearYe holds a download until there's room instead of failing partway.
 • The Ark edition: HearYe starts MacWhisper when a download begins, so its watch folder can pick up the audio.
 
 From 2.4.1:
